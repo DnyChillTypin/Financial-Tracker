@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import os
 import re
@@ -45,6 +46,34 @@ SPREADSHEET_NAME = os.getenv('SPREADSHEET_NAME')
 CRON_SECRET = os.getenv('CRON_SECRET')
 # Messenger PSID that receives the scheduled task list. Send `myid` to the bot to get it.
 REMINDER_RECIPIENT_ID = os.getenv('REMINDER_RECIPIENT_ID')
+# Messenger PSID(s) allowed to chat with the bot (comma-separated if multiple).
+# Falls back to REMINDER_RECIPIENT_ID when unset; fails closed if neither is set.
+ALLOWED_SENDER_ID = os.getenv('ALLOWED_SENDER_ID')
+# Optional Meta App Secret to verify X-Hub-Signature-256 on incoming webhook POSTs.
+APP_SECRET = os.getenv('APP_SECRET')
+
+def _allowed_sender_ids():
+    """Return the set of Messenger PSIDs allowed to interact with the bot."""
+    raw = (ALLOWED_SENDER_ID or "").strip() or (REMINDER_RECIPIENT_ID or "").strip()
+    return {sid.strip() for sid in raw.split(",") if sid.strip()}
+
+def _is_allowed_sender(sender_id):
+    """Return True only if sender_id is explicitly allowed (fail-closed)."""
+    if not sender_id:
+        return False
+    sender = str(sender_id).strip()
+    return any(hmac.compare_digest(sender, allowed) for allowed in _allowed_sender_ids())
+
+def _verify_webhook_signature(raw_body, signature_header):
+    """Verify Meta's X-Hub-Signature-256 header when APP_SECRET is configured."""
+    if not APP_SECRET:
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(
+        APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(signature_header, expected)
 
 # ──────────────────────────────────────────────
 # SHEET LAYOUTS
@@ -94,6 +123,11 @@ DELAYED_MARK = " (delayed)"
 
 # Sheets already checked for the old cell-note layout in this process.
 _migration_checked = set()
+MAX_SHEET_TITLE_LEN = 100
+_BACKUP_TITLE_RE = re.compile(r" backup \d{8}-\d{6}")
+
+def _is_backup_sheet(title):
+    return bool(_BACKUP_TITLE_RE.search(title or ""))
 
 def get_spreadsheet():
     scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
@@ -102,7 +136,14 @@ def get_spreadsheet():
     return client.open(SPREADSHEET_NAME)
 
 def get_finance_sheet():
-    sheet = get_spreadsheet().sheet1
+    spreadsheet = get_spreadsheet()
+    # Skip migration backup tabs (and health/tasks) in case a backup tab sits at index 0.
+    sheet = next(
+        (ws for ws in spreadsheet.worksheets()
+         if not _is_backup_sheet(ws.title)
+         and ws.title.strip().lower() not in ("health", "tasks")),
+        spreadsheet.sheet1,
+    )
     if "finance" not in _migration_checked:
         migrate_finance_sheet(sheet)
         _migration_checked.add("finance")
@@ -167,9 +208,15 @@ def _note_to_time_cell(note, fallback_date):
     return fallback_date.strftime("%Y-%m-%d") if fallback_date else "?"
 
 def _backup_and_clear_notes(sheet):
-    """Copy the sheet (notes included); return a callable that clears its notes."""
+    """Copy the sheet (notes included) at the end of the workbook; return a callable that clears its notes."""
     stamp = datetime.now(VIETNAM_TZ).strftime("%Y%m%d-%H%M%S")
-    sheet.duplicate(new_sheet_name=f"{sheet.title} backup {stamp}")
+    suffix = f" backup {stamp}"
+    base = sheet.title[:MAX_SHEET_TITLE_LEN - len(suffix)].rstrip()
+    backup_name = f"{base}{suffix}"
+    # Explicitly place the backup after existing sheets; omitting insertSheetIndex
+    # causes Google Sheets API to default to index 0, displacing sheet1.
+    insert_index = max(1, len(sheet.spreadsheet.worksheets()))
+    sheet.duplicate(insert_sheet_index=insert_index, new_sheet_name=backup_name)
     return lambda:sheet.spreadsheet.batch_update({"requests": [{
         "updateCells": {"range": {"sheetId": sheet.id}, "fields": "note"}}]})
 
@@ -1293,10 +1340,10 @@ def parse_and_handle(message_text, sender_id):
     elif keyword in ("task", "tasks", "todo"):
         handle_task_command(rest, sender_id)
 
-    # ── MYID: show the sender's Messenger ID (set it as REMINDER_RECIPIENT_ID) ──
+    # ── MYID: show the sender's Messenger ID (for ALLOWED_SENDER_ID / REMINDER_RECIPIENT_ID) ──
     elif keyword == "myid":
         send_message(sender_id, f"🆔 Your Messenger ID: {sender_id}\n"
-                     "Set it as REMINDER_RECIPIENT_ID to get the 7am / 10pm task list.")
+                     "Set it as ALLOWED_SENDER_ID (or REMINDER_RECIPIENT_ID for reminders).")
 
     # ── REMOVE: rm / remove — delete last entry ──
     elif keyword in ("rm", "remove"):
@@ -1518,15 +1565,28 @@ def verify_webhook():
 
 @app.route('/webhook', methods=['POST'])
 def handle_messages():
-    data = request.get_json()
+    if not _verify_webhook_signature(
+        request.get_data(), request.headers.get("X-Hub-Signature-256", "")
+    ):
+        return 'Forbidden', 403
+
+    data = request.get_json(silent=True) or {}
 
     if data.get("object") == "page":
         for entry in data.get("entry", []):
             for messaging_event in entry.get("messaging", []):
+                is_postback = bool(messaging_event.get("postback"))
+                message = messaging_event.get("message")
+                if not is_postback and (not message or message.get("is_echo")):
+                    continue
+
+                sender_id = messaging_event.get("sender", {}).get("id")
+                if not _is_allowed_sender(sender_id):
+                    print(f"Ignoring event from unauthorized sender: {sender_id}")
+                    continue
 
                 # ── Handle postback taps (persistent menu / ice breakers) ──
-                if messaging_event.get("postback"):
-                    sender_id = messaging_event["sender"]["id"]
+                if is_postback:
                     payload = messaging_event["postback"].get("payload", "")
                     try:
                         handle_postback(payload, sender_id)
@@ -1535,38 +1595,31 @@ def handle_messages():
                         send_message(sender_id, f"❌ Unexpected error: {str(e)}")
                     continue
 
-                # ── Handle text messages ──
-                if messaging_event.get("message"):
+                # ── Handle text messages & quick replies ──
+                mid = message.get("mid")
+                if mid and _is_duplicate(mid):
+                    continue
 
-                    if messaging_event["message"].get("is_echo"):
-                        continue
-
-                    mid = messaging_event["message"].get("mid")
-                    if mid and _is_duplicate(mid):
-                        continue
-
-                    sender_id = messaging_event["sender"]["id"]
-
-                    # ── Handle quick replies ──
-                    if "quick_reply" in messaging_event["message"]:
-                        payload = messaging_event["message"]["quick_reply"]["payload"]
-                        try:
-                            handle_postback(payload, sender_id)
-                        except Exception as e:
-                            print(f"Quick reply error: {e}")
-                            send_message(sender_id, f"❌ Unexpected error: {str(e)}")
-                        continue
-
-                    message_text = messaging_event["message"].get("text", "").strip()
-
-                    if not message_text:
-                        continue
-
+                # ── Handle quick replies ──
+                if "quick_reply" in message:
+                    payload = message["quick_reply"]["payload"]
                     try:
-                        parse_and_handle(message_text, sender_id)
+                        handle_postback(payload, sender_id)
                     except Exception as e:
-                        print(f"Unhandled error: {e}")
+                        print(f"Quick reply error: {e}")
                         send_message(sender_id, f"❌ Unexpected error: {str(e)}")
+                    continue
+
+                message_text = message.get("text", "").strip()
+
+                if not message_text:
+                    continue
+
+                try:
+                    parse_and_handle(message_text, sender_id)
+                except Exception as e:
+                    print(f"Unhandled error: {e}")
+                    send_message(sender_id, f"❌ Unexpected error: {str(e)}")
 
         return 'EVENT_RECEIVED', 200
     else:

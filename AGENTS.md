@@ -26,6 +26,8 @@ The application requires the following environment variables in `.env`:
 - `SPREADSHEET_NAME`: Target Google Spreadsheet name.
 - `CRON_SECRET`: Secret the external scheduler passes as `?key=` to `/cron/tasks`.
 - `REMINDER_RECIPIENT_ID`: Messenger PSID that receives the scheduled task list (send `myid` to the bot to get it).
+- `ALLOWED_SENDER_ID`: Messenger PSID (or comma-separated PSIDs) allowed to chat with the bot. Falls back to `REMINDER_RECIPIENT_ID` when unset; fails closed (blocks everyone) if neither is set.
+- `APP_SECRET` *(optional)*: Meta App Secret used to verify `X-Hub-Signature-256` on incoming `POST /webhook` requests.
 
 ---
 
@@ -147,6 +149,7 @@ Delayed logs (`-x`) must always receive their own row. Insert that row into its 
   - Run `python test_parse.py` to test argument parsing logic for `total`.
   - Run `python test_sleep_wake.py` to test sleep/wake alternation and duplicate window handling.
   - Run `python test_logging_delay.py` to test delayed logs, timestamp columns, tasks and migration.
+  - Run `python test_access_control.py` to test owner-only sender allowlisting and webhook signature verification.
 - **Local Run**: `python main.py` runs Flask on port 5000 in debug mode.
 - **Tunneling**: For local webhook testing with Facebook, use a tunnel like Cloudflare Tunnel (`cloudflared`) or ngrok.
 - **Preserving Comments**: When modifying `main.py`, preserve all section banners and existing docstrings.

@@ -66,7 +66,8 @@ class Sheet:
     def delete_rows(self, row):
         del self.rows[row - 1]
 
-    def duplicate(self, new_sheet_name=None):
+    def duplicate(self, insert_sheet_index=None, new_sheet_name=None):
+        self.backup_index = insert_sheet_index
         self.backup_name = new_sheet_name
 
     def _metadata(self, params=None):
@@ -455,8 +456,33 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sheet.rows[3][1], '2026-10-03')  # no note: date only
         self.assertEqual(sheet.rows[1][2:4], ['10', 'food'])
         self.assertTrue(sheet.backup_name.startswith('Sheet1 backup'))
+        self.assertGreaterEqual(sheet.backup_index, 1)
         sheet.spreadsheet.batch_update.assert_called_once()
         self.assertFalse(main.migrate_finance_sheet(sheet))
+
+    def test_backup_places_copy_at_end_and_caps_title_to_100_chars(self):
+        long_title = "Finance " + "x" * 95
+        sheet = Sheet(title=long_title)
+        sheet.spreadsheet.worksheets.return_value = [sheet, MagicMock(), MagicMock()]
+        sheet.rows += [['03-10-2026', 'x', '10', 'food', '', '', '']]
+        self.assertTrue(main.migrate_finance_sheet(sheet))
+        self.assertEqual(sheet.backup_index, 3)
+        self.assertLessEqual(len(sheet.backup_name), main.MAX_SHEET_TITLE_LEN)
+        self.assertRegex(sheet.backup_name, r' backup \d{8}-\d{6}$')
+
+    def test_get_finance_sheet_skips_backup_tabs_at_index_zero(self):
+        backup1 = Sheet(title='Sheet1 backup 20261124-040000 backup 20261125-050000')
+        backup2 = Sheet(title='health backup 20261124-040000')
+        real_finance = Sheet(title='Sheet1')
+        health = Sheet(main.HEALTH_HEADER, main.HEALTH_WIDTH, title='health')
+        tasks = Sheet(main.TASKS_HEADER, main.TASKS_WIDTH, title='tasks')
+        spreadsheet = MagicMock()
+        spreadsheet.worksheets.return_value = [backup1, backup2, real_finance, health, tasks]
+        spreadsheet.sheet1 = backup1
+        main._migration_checked.discard('finance')
+        with patch.object(main, 'get_spreadsheet', return_value=spreadsheet):
+            picked = main.get_finance_sheet()
+        self.assertIs(picked, real_finance)
 
     def test_health_is_rewritten_into_timestamp_columns(self):
         sheet = Sheet(["Date", "Weight", "Exercises", "Jerk", "Sleep", "Wake Up", "Notes"],
